@@ -12,7 +12,7 @@ import pymunk.pygame_util
 from pymunk import Vec2d
 
 from drone2d.environments.drone import Drone
-from drone2d.environments.utils import clip_norm, distance_normalized
+from drone2d.environments.utils import clip_norm, clip_scalar, distance_normalized
 
 
 class Drone2dEnv(gym.Env):
@@ -269,10 +269,10 @@ class Drone2dEnv(gym.Env):
         pos_x, pos_y, vel_x, vel_y, omega, alpha = self._get_drone_state()
 
         # Normalize observations
-        norm_vel_x = np.clip(vel_x / self.max_velocity_component, -1, 1)
-        norm_vel_y = np.clip(vel_y / self.max_velocity_component, -1, 1)
-        norm_omega = np.clip(omega / self.max_angular_velocity, -1, 1)
-        norm_alpha = np.clip(alpha / (np.pi / 2), -1, 1) # Normalize angle based on full rotation possibility
+        norm_vel_x = clip_scalar(vel_x / self.max_velocity_component, -1, 1)
+        norm_vel_y = clip_scalar(vel_y / self.max_velocity_component, -1, 1)
+        norm_omega = clip_scalar(omega / self.max_angular_velocity, -1, 1)
+        norm_alpha = clip_scalar(alpha / (np.pi / 2), -1, 1) # Normalize angle based on full rotation possibility
         norm_pos_x = clip_norm(pos_x, self.window_size)
         norm_pos_y = clip_norm(pos_y, self.window_size)
         target = self._object_observation(self.target_enabled, self.x_target, self.y_target)
@@ -294,7 +294,7 @@ class Drone2dEnv(gym.Env):
     def battery_level(self) -> float:
         if not self.battery_enabled:
             return 1.0
-        return float(np.clip(self.battery / self.max_battery, 0.0, 1.0))
+        return float(clip_scalar(self.battery / self.max_battery, 0.0, 1.0))
 
     def _apply_action_and_step_physics(self, action: np.ndarray):
         """Applies action forces and steps the Pymunk simulation."""
@@ -446,8 +446,13 @@ class Drone2dEnv(gym.Env):
 
         if self._first_step: self._first_step = False
 
-        self._update_battery(self.get_observation())
         obs = self.get_observation()
+        if self.battery_enabled:
+            self._update_battery(obs)
+            obs[8:10] = self._object_observation(True, self.x_battery, self.y_battery)
+            level = self.battery_level
+            obs[10] = level
+            obs[14] = level < self.battery_low_threshold
         terminated, truncated = self._check_termination(obs)
         if terminated:
             reward = self.penalty_ruin if self.info["ruin"] else self.penalty_crash
@@ -462,7 +467,11 @@ class Drone2dEnv(gym.Env):
         if self.render_mode == "human":
             self.render()
 
-        return self.get_observation(), reward, terminated, truncated, self.info.copy()
+        if self.render_mode == "human" or self.target_enabled or self.package_enabled:
+            # Rendering can move objects, and contact can respawn or collect them.
+            obs = self.get_observation()
+
+        return obs, reward, terminated, truncated, self.info.copy()
 
 
     def reset(self, seed: int | None = None, options: Dict[str, Any] | None = None) -> Tuple[np.ndarray, Dict[str, Any]]:
@@ -710,7 +719,7 @@ class Drone2dEnv(gym.Env):
         """Draws the battery level gauge."""
         if not self.screen or not self.font: return
 
-        battery_ratio = np.clip(self.battery / self.max_battery, 0.0, 1.0)
+        battery_ratio = clip_scalar(self.battery / self.max_battery, 0.0, 1.0)
         gauge_x = 10
         gauge_y = 10 # Position at top-left
         gauge_width = 200

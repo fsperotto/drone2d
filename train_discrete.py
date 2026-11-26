@@ -7,7 +7,6 @@ from typing import Literal
 from dataclasses import dataclass, replace
 
 import gymnasium as gym
-from gymnasium.wrappers.vector import DictInfoToList
 import numpy as np
 import torch
 import torch.nn as nn
@@ -24,7 +23,7 @@ from drone2d.nn import load_drone_checkpoint
 from drone2d.parser import DISCRETE_TASKS, SceneOptions, parse_env_kwargs, scene_kwargs, task_environment
 from drone2d.nn import AgentDiscrete as Agent
 from drone2d.ewc import consolidate_params, estimate_fisher, ewc_penalty
-from drone2d.training import export_training
+from drone2d.training import export_training, make_rollout_envs
 
 
 @dataclass
@@ -41,20 +40,22 @@ class Args(SceneOptions):
     """if toggled, cuda will be enabled by default"""
     track: bool = False
     """if toggled, this experiment will be tracked with Weights and Biases"""
-    wandb_project_name: str = None
+    wandb_project_name: str | None = None
     """the wandb's project name"""
-    wandb_entity: str = None
+    wandb_entity: str | None = None
     """the entity (team) of wandb's project"""
 
     # Algorithm specific arguments
     env_id: str | None = None  # Gymnasium environment ID
     task: Literal["survive", "delivery", "budget"] | None = None  # Drone reward task
-    pretrained_env_id: str = None
+    pretrained_env_id: str | None = None
     """the id of the environment the pretrained model was trained on. Defaults to env_id if None"""
     total_timesteps: int = 500000
     """total timesteps of the experiments"""
     learning_rate: float = 2.5e-4
     """the learning rate of the optimizer"""
+    vector_backend: Literal["sync", "async"] = "sync"
+    """Step environments in one process or use one subprocess per environment."""
     num_envs: int = 4
     """the number of parallel game environments"""
     num_steps: int = 128
@@ -81,9 +82,9 @@ class Args(SceneOptions):
     """coefficient of the value function"""
     max_grad_norm: float = 0.5
     """the maximum norm for the gradient clipping"""
-    target_kl: float = None
+    target_kl: float | None = None
     """the target KL divergence threshold"""
-    pretrained_model_path: str = None # Path to the pretrained model
+    pretrained_model_path: str | None = None # Path to the pretrained model
     """path to pretrained model to load and extend"""
     guided_exploration: bool = False
     """guided exploration by the pretrained model"""
@@ -163,10 +164,10 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
 
     # env setup
-    envs = DictInfoToList(gym.vector.SyncVectorEnv(
+    envs = make_rollout_envs(
         [make_env(args) for _ in range(args.num_envs)],
-        autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
-    ))
+        args.vector_backend,
+    )
     assert isinstance(envs.single_action_space, gym.spaces.Discrete), "only discrete action space is supported"
 
     pretrained_agent = None
@@ -259,6 +260,9 @@ if __name__ == "__main__":
     # TRY NOT TO MODIFY: start the game
     global_step = 0
     start_time = time.time()
+    progress_start = time.monotonic()
+    next_progress_time = progress_start + 5
+    planned_steps = args.num_iterations * args.batch_size
     next_obs, reset_infos = envs.reset(seed=args.seed)
     next_obs = torch.Tensor(next_obs).to(device)
     next_done = torch.zeros(args.num_envs).to(device)
@@ -269,6 +273,7 @@ if __name__ == "__main__":
     episode_lengths = []
     episode_stats = {key: [] for info in reset_infos for key in info if not key.startswith('_')}
 
+    print(f"Training {args.env_id} on {device} with {args.num_envs} {args.vector_backend} env(s) for {planned_steps:,} rollout steps", flush=True)
     for iteration in range(1, args.num_iterations + 1):
         # Annealing the rate if instructed to do so.
         if args.anneal_lr:
@@ -282,6 +287,15 @@ if __name__ == "__main__":
 
         for step in range(0, args.num_steps):
             global_step += args.num_envs
+            now = time.monotonic()
+            if now >= next_progress_time:
+                steps_per_second = global_step / (now - progress_start)
+                print(
+                    f"Progress: {global_step:,}/{planned_steps:,} steps "
+                    f"({global_step / planned_steps:.1%}), {steps_per_second:,.0f} steps/s",
+                    flush=True,
+                )
+                next_progress_time = now + 5
             obs[step] = next_obs
             dones[step] = next_done
 
@@ -473,15 +487,11 @@ if __name__ == "__main__":
 
     if args.target_dir is not None:
         config = {**vars(args), "device": str(device)}
-        environment = envs.unwrapped.envs[0].unwrapped
-        if hasattr(environment, "scene_defaults"):
-            config["env_kwargs"] = {
-                **args.env_kwargs,
-                "battery": environment.battery_enabled,
-                "target": environment.target_enabled,
-                "package": environment.package_enabled,
-                "continual": environment.continual,
-            }
+        if args.env_id in DISCRETE_TASKS.values():
+            config["env_kwargs"] = args.env_kwargs.copy()
+            for option in ("battery", "target", "package", "continual"):
+                attr = option if option == "continual" else f"{option}_enabled"
+                config["env_kwargs"][option] = envs.unwrapped.get_attr(attr)[0]
 
     envs.close()
     writer.close()
@@ -495,3 +505,5 @@ if __name__ == "__main__":
 
     if args.target_dir is not None:
         export_training(args.target_dir, checkpoint_path, "manager.pt", training_episodes, config)
+
+    print(f"Training complete: {global_step:,} steps", flush=True)

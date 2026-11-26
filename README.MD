@@ -143,6 +143,19 @@ python visualize_discrete.py \
 ```
 > You can change the location of the red target point with a left click, the battery with a right click and the package with a middle click.
 
+### Parallel rollout collection
+
+Both trainers default to `--vector-backend sync`. Use `async` to step each
+environment in its own subprocess. To compare backends fairly, keep
+`--num-envs` and `--num-steps` the same.
+
+```bash
+python train_continuous.py --task delivery --num-envs 8 --num-steps 64 --vector-backend async
+```
+
+Eight environments and 64 steps collect 512 transitions per PPO update.
+Subprocess communication can outweigh the benefit for lightweight tasks.
+
 ### Export training artifacts
 
 Pass an output directory to either trainer to save the final model, per-episode

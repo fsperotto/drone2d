@@ -42,3 +42,17 @@ def export_training(target_dir: Path, checkpoint_path, model_name, episodes, con
     axes[-1].set_xlabel("Training timesteps")
     figure.savefig(target_dir / "learning_curves.png", dpi=140)
     print(f"Training artifacts saved to {target_dir.resolve()}")
+
+
+def make_rollout_envs(env_fns, backend):
+    """Keep the same autoreset and info format across rollout backends."""
+    from gymnasium.vector import AsyncVectorEnv, AutoresetMode, SyncVectorEnv
+    from gymnasium.wrappers.vector import DictInfoToList
+
+    if backend == "async":
+        envs = AsyncVectorEnv(
+            env_fns, context="spawn", autoreset_mode=AutoresetMode.SAME_STEP
+        )
+    else:
+        envs = SyncVectorEnv(env_fns, autoreset_mode=AutoresetMode.SAME_STEP)
+    return DictInfoToList(envs)

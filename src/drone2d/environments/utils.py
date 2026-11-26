@@ -1,9 +1,13 @@
 import numpy as np
 
 
+def clip_scalar(value, low, high):
+    return min(max(value, low), high)
+
+
 def clip_norm(x, window_size):
     """Normalize coordinate to [-1, 1] based on window size."""
-    return np.clip(x / (window_size / 2) - 1, -1, 1)
+    return clip_scalar(x / (window_size / 2) - 1, -1, 1)
 
 
 def unclip_norm(norm_x, window_size):
