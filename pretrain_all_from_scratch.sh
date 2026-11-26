@@ -8,6 +8,7 @@ pretrain_all_from_scratch() (
     for task in base hover run target survive delivery; do
         printf 'Training %s from scratch\n' "$task"
         python -u train_continuous.py --task "$task" --total-timesteps 1000000 \
+            --num-envs 8 --num-steps 64 --vector-backend sync \
             --target-dir "pretrained/$task" || return "$?"
     done
 )
