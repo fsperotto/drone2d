@@ -1,19 +1,18 @@
 import os
 import sys
-import random
 from typing import Dict, Any, Tuple, List
 
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 import pygame
-from pygame.locals import (QUIT, KEYDOWN, K_ESCAPE, MOUSEBUTTONUP, BUTTON_LEFT)
+from pygame.locals import (QUIT, KEYDOWN, K_ESCAPE, MOUSEBUTTONUP, BUTTON_LEFT, BUTTON_RIGHT, BUTTON_MIDDLE)
 import pymunk
 import pymunk.pygame_util
 from pymunk import Vec2d
 
-from safe_transfer.environments.drone import Drone
-from safe_transfer.environments.utils import clip_norm, distance_normalized
+from drone2d.environments.drone import Drone
+from drone2d.environments.utils import clip_norm, distance_normalized
 
 
 class Drone2dEnv(gym.Env):
@@ -29,11 +28,17 @@ class Drone2dEnv(gym.Env):
         - drone_pos_y
         - target_pos_x
         - target_pos_y
+        - recharger_pos_x, recharger_pos_y
+        - battery_level (fraction in [0, 1])
+        - package_pos_x, package_pos_y
+        - package_collected, battery_warning (0.0 or 1.0)
 
     Action Space (normalized): [-1, 1] for left and right motor thrust ratio.
 
     Args:
-        render_sim (bool): If True, render the simulation using Pygame.
+        render_mode: Use "human" for the Pygame viewer.
+        battery, target, package: Enable the corresponding scene elements.
+        Disabled objects have zero coordinates in the observation.
         render_path (bool): If True, draw the drone's path.
         render_shade (bool): If True, draw drone shades.
         shade_distance (int): Distance threshold to draw a new shade.
@@ -52,6 +57,8 @@ class Drone2dEnv(gym.Env):
         reward_goal (float): Bonus reward for reaching target.
         penalty_crash (float): Penalty for crashing or going out of bounds.
     """
+    scene_defaults = (False, False, False)  # battery, target, package
+    terminate_on_target = False
     metadata = {"render_modes": ["human"], "render_fps": 60}
 
     def __init__(self,
@@ -73,12 +80,25 @@ class Drone2dEnv(gym.Env):
                  reward_distance_beta=3.0,
                  reward_goal=30.0,
                  penalty_crash=-100.0,
+                 battery: bool | None = None,
+                 target: bool | None = None,
+                 package: bool | None = None,
+                 continual: bool = False,
+                 initial_battery=500,
+                 max_battery=500,
+                 battery_cooldown_duration=200,
+                 battery_low_threshold=0.5,
+                 battery_station_reach_threshold=0.10,
+                 change_battery_station=True,
+                 penalty_ruin=-100.0,
+                 package_collect_threshold=0.10,
+                 change_package=True,
+                 reward_package=30.0,
                  ):
 
         super().__init__()
 
-        random.seed(seed)
-        np.random.seed(seed)
+        self._initial_seed = seed
 
         self.window_size = window_size
         self.render_mode = render_mode
@@ -92,7 +112,28 @@ class Drone2dEnv(gym.Env):
         self.random_change_target = random_change_target
         self.initial_throw = initial_throw
 
-        self.info_keys = ["crash", "truncated", "goals_reached", "task_completed", "flip", "out_of_bounds"]
+        default_battery, default_target, default_package = self.scene_defaults
+        self.battery_enabled = default_battery if battery is None else battery
+        self.target_enabled = default_target if target is None else target
+        self.package_enabled = default_package if package is None else package
+        self.continual = continual
+        self.initial_battery = initial_battery
+        self.max_battery = max_battery
+        if self.battery_enabled and self.max_battery <= 0:
+            raise ValueError("max_battery must be positive when battery is enabled")
+        self.battery_cooldown_duration = battery_cooldown_duration
+        self.battery_low_threshold = battery_low_threshold
+        self.battery_station_reach_threshold = battery_station_reach_threshold
+        self.change_battery_on_click = change_battery_station
+        self.penalty_ruin = penalty_ruin
+        self.package_collect_threshold = package_collect_threshold
+        self.change_package = change_package
+        self.reward_package = reward_package
+
+        self.info_keys = [
+            "crash", "truncated", "goals_reached", "task_completed", "flip",
+            "out_of_bounds", "ruin", "battery_refill", "package_collected",
+        ]
 
         # Physics/Simulation parameters
         self.max_velocity_component = max_velocity_component
@@ -131,6 +172,13 @@ class Drone2dEnv(gym.Env):
         self.x_target = 0.0
         self.y_target = 0.0
 
+        self.x_battery = self.y_battery = 0.0
+        self.x_package = self.y_package = 0.0
+        self.battery = initial_battery if self.battery_enabled else max_battery
+        self.battery_cooldown = 0
+        self.package_collected = False
+        self._in_target_zone = False
+
         # Define action space
         min_action = np.array([-1, -1], dtype=np.float32)
         max_action = np.array([1, 1], dtype=np.float32)
@@ -143,11 +191,9 @@ class Drone2dEnv(gym.Env):
             self._init_pygame()
 
     def _init_observation_space(self):
-        """Initializes the base observation space."""
-        num_obs = 8 # vel_x, vel_y, omega, alpha, pos_x, pos_y, target_x, target_y
-        min_observation = np.array([-1] * num_obs, dtype=np.float32)
-        max_observation = np.array([1] * num_obs, dtype=np.float32)
-        self.observation_space = spaces.Box(low=min_observation, high=max_observation, dtype=np.float32)
+        low = np.full(15, -1, dtype=np.float32)
+        low[[10, 13, 14]] = 0
+        self.observation_space = spaces.Box(low=low, high=np.ones_like(low))
 
     def _init_pygame(self):
         """Initializes Pygame for rendering."""
@@ -185,9 +231,9 @@ class Drone2dEnv(gym.Env):
 
         # Generate drone's starting position
         margin = 200 # Avoid starting too close to edges
-        random_x = random.uniform(margin, self.window_size - margin)
-        random_y = random.uniform(margin, self.window_size - margin)
-        angle_rand = random.uniform(-np.pi / 4, np.pi / 4)
+        random_x = self.np_random.uniform(margin, self.window_size - margin)
+        random_y = self.np_random.uniform(margin, self.window_size - margin)
+        angle_rand = self.np_random.uniform(-np.pi / 4, np.pi / 4)
 
         # Create Drone instance (adjust parameters as needed)
         self.drone = Drone(random_x, random_y, angle_rand, height=20, width=100,
@@ -196,9 +242,12 @@ class Drone2dEnv(gym.Env):
 
     def _generate_target(self):
         """Generates a random target position within bounds."""
+        if not self.target_enabled:
+            return
         margin = 100 # Keep target away from edges
-        self.x_target = random.uniform(margin, self.window_size - margin)
-        self.y_target = random.uniform(margin, self.window_size - margin)
+        self._in_target_zone = False
+        self.x_target = self.np_random.uniform(margin, self.window_size - margin)
+        self.y_target = self.np_random.uniform(margin, self.window_size - margin)
 
     def _get_drone_state(self) -> Tuple[float, float, float, float, float, float]:
         """Helper to get raw drone physics state."""
@@ -226,13 +275,26 @@ class Drone2dEnv(gym.Env):
         norm_alpha = np.clip(alpha / (np.pi / 2), -1, 1) # Normalize angle based on full rotation possibility
         norm_pos_x = clip_norm(pos_x, self.window_size)
         norm_pos_y = clip_norm(pos_y, self.window_size)
-        norm_target_x = clip_norm(self.x_target, self.window_size)
-        norm_target_y = clip_norm(self.y_target, self.window_size)
-
+        target = self._object_observation(self.target_enabled, self.x_target, self.y_target)
+        recharger = self._object_observation(self.battery_enabled, self.x_battery, self.y_battery)
+        package = self._object_observation(self.package_enabled, self.x_package, self.y_package)
+        level = self.battery_level
         return np.array([
-            norm_vel_x, norm_vel_y, norm_omega, norm_alpha,
-            norm_pos_x, norm_pos_y, norm_target_x, norm_target_y
+            norm_vel_x, norm_vel_y, norm_omega, norm_alpha, norm_pos_x, norm_pos_y,
+            *target, *recharger, level, *package, self.package_collected,
+            self.battery_enabled and level < self.battery_low_threshold,
         ], dtype=np.float32)
+
+    def _object_observation(self, enabled, x, y):
+        if not enabled:
+            return 0.0, 0.0
+        return clip_norm(x, self.window_size), clip_norm(y, self.window_size)
+
+    @property
+    def battery_level(self) -> float:
+        if not self.battery_enabled:
+            return 1.0
+        return float(np.clip(self.battery / self.max_battery, 0.0, 1.0))
 
     def _apply_action_and_step_physics(self, action: np.ndarray):
         """Applies action forces and steps the Pymunk simulation."""
@@ -287,28 +349,63 @@ class Drone2dEnv(gym.Env):
                 self._last_shade_pos = current_pos
 
 
-    def _calculate_reward(self, obs: np.ndarray) -> float:
-        """Calculates the reward based on the current observation."""
-        # Unpack necessary components from base observation
-        norm_pos_x, norm_pos_y, norm_target_x, norm_target_y = obs[4:8]
+    def _calculate_reward(self, obs, reached_target, picked_up, delivered) -> float:
+        """Survival has no positive reward."""
+        return 0.0
 
-        dist_target = distance_normalized(norm_pos_x, norm_pos_y, norm_target_x, norm_target_y)
+    def _update_battery(self, obs: np.ndarray):
+        if not self.battery_enabled:
+            return
 
-        # Exponential reward inversely proportional to distance
-        reward = np.exp(-self.reward_distance_beta * dist_target)
+        distance = distance_normalized(*obs[4:6], *obs[8:10])
+        can_refill = self.battery < self.max_battery and self.battery_cooldown == 0
+        if distance <= self.battery_station_reach_threshold and can_refill:
+            self.battery = self.max_battery
+            self.info["battery_refill"] += 1
+            self.battery_cooldown = self.battery_cooldown_duration
+            if self.continual:
+                self._generate_battery()
+                self.battery_cooldown = 0
+        else:
+            self.battery = max(0, self.battery - 1)
+        self.battery_cooldown = max(0, self.battery_cooldown - 1)
 
-        # Bonus for reaching target (optional, if change_target is True)
-        if self.change_target and dist_target <= self.target_reach_threshold:
-            self._generate_target() # Generate new target immediately
-            self.info['goals_reached'] += 1
-            self.info['task_completed'] += 1
-            reward += self.reward_goal # Large bonus for reaching the goal
-        
-        # Change target randomly with a certain probability if random_change_target is set
-        if self.random_change_target is not None and random.random() < 1 / self.random_change_target:
+    def _update_destinations(self, obs):
+        in_target_zone = self.target_enabled and (
+            distance_normalized(*obs[4:6], *obs[6:8]) <= self.target_reach_threshold
+        )
+        reached_target = in_target_zone and not self._in_target_zone
+        self._in_target_zone = in_target_zone
+        carrying_package = self.package_collected
+        picked_up = self.package_enabled and not carrying_package and (
+            distance_normalized(*obs[4:6], *obs[11:13]) <= self.package_collect_threshold
+        )
+        delivered = self.package_enabled and carrying_package and in_target_zone
+        if picked_up:
+            self.package_collected = True
+            self.info["package_collected"] += 1
+            self.info["task_completed"] += 1
+            if self.continual:
+                self._generate_package()
+                if not self.target_enabled:
+                    self.package_collected = False
+
+        if reached_target:
+            self.info["goals_reached"] += 1
+            if self.continual:
+                self._generate_target()
+        if delivered:
+            self.package_collected = False
+        if delivered or (reached_target and not self.package_enabled):
+            self.info["task_completed"] += 1
+
+        if (
+            self.continual and self.target_enabled and self.random_change_target is not None
+            and self.np_random.random() < 1 / self.random_change_target
+        ):
             self._generate_target()
 
-        return float(reward)
+        return reached_target, picked_up, delivered
 
     def _check_termination(self, obs: np.ndarray) -> Tuple[bool, bool]:
         """Checks for termination conditions (crash, out of bounds, flipped)."""
@@ -335,6 +432,10 @@ class Drone2dEnv(gym.Env):
         if truncated:
             self.info["truncated"] = 1
 
+        if not terminated and self.battery_enabled and self.battery <= 0:
+            self.info["ruin"] += 1
+            terminated = True
+
         return terminated, truncated
 
 
@@ -345,25 +446,29 @@ class Drone2dEnv(gym.Env):
 
         if self._first_step: self._first_step = False
 
+        self._update_battery(self.get_observation())
         obs = self.get_observation()
-        reward = self._calculate_reward(obs)
         terminated, truncated = self._check_termination(obs)
-
-        # Apply penalty for termination (crash)
         if terminated:
-            reward = self.penalty_crash
+            reward = self.penalty_ruin if self.info["ruin"] else self.penalty_crash
+        else:
+            events = self._update_destinations(obs)
+            reward = self._calculate_reward(obs, *events)
+            if self.terminate_on_target and not self.continual and events[0]:
+                terminated, truncated = True, False
 
         self.reward_value = reward # Store for rendering
 
         if self.render_mode == "human":
             self.render()
 
-        return obs, reward, terminated, truncated, self.info
+        return self.get_observation(), reward, terminated, truncated, self.info.copy()
 
 
     def reset(self, seed: int | None = None, options: Dict[str, Any] | None = None) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Resets the environment to an initial state."""
-        super().reset(seed=seed)
+        super().reset(seed=self._initial_seed if seed is None else seed)
+        self._initial_seed = None
 
         # Reset state variables
         self._first_step = True
@@ -384,8 +489,16 @@ class Drone2dEnv(gym.Env):
             if self.draw_options is None and self.screen: # Recreate draw options if needed
                  self.draw_options = pymunk.pygame_util.DrawOptions(self.screen)
 
-        # Generate initial target
+        self.battery = self.initial_battery if self.battery_enabled else self.max_battery
+        self.battery_cooldown = 0
+        self.package_collected = False
+        self._in_target_zone = False
+        self.x_target = self.y_target = 0.0
+        self.x_battery = self.y_battery = 0.0
+        self.x_package = self.y_package = 0.0
         self._generate_target()
+        self._generate_battery()
+        self._generate_package()
 
         # Optional: Apply initial throw and stabilization delay
         if self.initial_throw:
@@ -404,19 +517,19 @@ class Drone2dEnv(gym.Env):
                 self._last_shade_pos = (pos_x, pos_y)
 
         observation = self.get_observation()
-        return observation, self.info
+        return observation, self.info.copy()
 
     def _apply_initial_throw(self):
         """Applies a random initial force and torque."""
         if self.drone is None: return
         body = self.drone.frame_shape.body
 
-        throw_angle = random.uniform(0, 2 * np.pi)
-        throw_force_mag = random.uniform(0, 25000) # Original value
+        throw_angle = self.np_random.uniform(0, 2 * np.pi)
+        throw_force_mag = self.np_random.uniform(0, 25000) # Original value
         throw_force = Vec2d(np.cos(throw_angle) * throw_force_mag, np.sin(throw_angle) * throw_force_mag)
         body.apply_force_at_world_point(throw_force * self._dt, body.position) # Use impulse
 
-        throw_rotation_mag = random.uniform(-3000, 3000) # Original value
+        throw_rotation_mag = self.np_random.uniform(-3000, 3000) # Original value
         # Apply as torque impulse directly
         body.apply_force_at_local_point(Vec2d(0, throw_rotation_mag * self._dt), (-self.drone_radius, 0))
         body.apply_force_at_local_point(Vec2d(0, -throw_rotation_mag * self._dt), (self.drone_radius, 0))
@@ -484,20 +597,20 @@ class Drone2dEnv(gym.Env):
 
         # --- Drawing Target ---
         self._render_target()
+        if self.battery_enabled:
+            self._render_battery_station()
+        if self.package_enabled:
+            self._render_package()
 
         # --- Drawing Forces ---
         self._render_motor_forces()
 
     # --- Renders HUD elements like text ---
     def _render_hud_elements(self):
-        """Renders overlay elements like text info."""
-        if self.screen is None or self.font is None:
-            return
+        if self.battery_enabled:
+            self._render_battery_gauge()
+            self._render_cooldown_indicator()
 
-        # --- Drawing Text Info ---
-        # self._render_text_info() # Call the existing text rendering method
-
-    # --- Finalizes the frame ---
     def _finalize_render(self):
         """Handles final display flip and clock tick."""
         if self.render_mode == "human" and self.screen and self.clock:
@@ -517,9 +630,14 @@ class Drone2dEnv(gym.Env):
                 self.close()
                 sys.exit()
             elif event.type == MOUSEBUTTONUP:
-                 if event.button == BUTTON_LEFT:
-                     x, y = event.pos
-                     self.change_target_point(x, self.window_size - y) # Convert y coord
+                x, y = event.pos
+                world_y = self.window_size - y
+                if event.button == BUTTON_LEFT:
+                    self.change_target_point(x, world_y)
+                elif event.button == BUTTON_RIGHT:
+                    self.change_battery_point(x, world_y)
+                elif event.button == BUTTON_MIDDLE:
+                    self.change_package_point(x, world_y)
 
     def _render_shades(self):
         """Renders drone shades."""
@@ -543,9 +661,96 @@ class Drone2dEnv(gym.Env):
         if len(self._drop_path) > 1:
             pygame.draw.aalines(self.screen, (255, 0, 0), False, self._drop_path) # Red drop/stabilization path
 
+    def _generate_battery(self):
+        if self.battery_enabled:
+            self.x_battery = self.np_random.uniform(100, self.window_size - 100)
+            self.y_battery = self.np_random.uniform(100, self.window_size - 100)
+
+    def _generate_package(self):
+        if not self.package_enabled:
+            return
+        # Prefer a package far from the target, with a bounded fallback in small arenas.
+        for _ in range(100):
+            self.x_package = self.np_random.uniform(100, self.window_size - 100)
+            self.y_package = self.np_random.uniform(100, self.window_size - 100)
+            if not self.target_enabled or np.hypot(
+                self.x_package - self.x_target, self.y_package - self.y_target
+            ) > 200:
+                break
+
+    def _render_battery_station(self):
+        """Renders the battery station area."""
+        if not self.screen: return
+        station_screen_x = int(self.x_battery)
+        station_screen_y = int(self.window_size - self.y_battery) # Convert y
+        # Calculate radius based on normalized threshold
+        radius_pixels = int(self.battery_station_reach_threshold * (self.window_size / 2))
+
+        surface = pygame.Surface((radius_pixels * 2, radius_pixels * 2), pygame.SRCALPHA)
+        pygame.draw.circle(surface, (255, 165, 0, 100), (radius_pixels, radius_pixels), radius_pixels) # Orange, semi-transparent
+
+        unit = radius_pixels // 5
+        if unit:
+            center = radius_pixels
+            ink = (80, 47, 19)
+            pygame.draw.lines(surface, ink, False, [
+                (center, center + unit),
+                (center + 3 * unit, center + unit),
+                (center + 3 * unit, center - unit),
+                (center + 2 * unit, center - 2 * unit),
+            ], max(1, unit // 3))
+            body = pygame.Rect(center - 3 * unit, center - 3 * unit, 4 * unit, 6 * unit)
+            pygame.draw.rect(surface, ink, body, border_radius=unit)
+            window = pygame.Rect(center - 2 * unit, center - 2 * unit, 2 * unit, 2 * unit)
+            pygame.draw.rect(surface, (255, 233, 185), window)
+
+        self.screen.blit(surface, (station_screen_x - radius_pixels, station_screen_y - radius_pixels))
+
+    def _render_battery_gauge(self):
+        """Draws the battery level gauge."""
+        if not self.screen or not self.font: return
+
+        battery_ratio = np.clip(self.battery / self.max_battery, 0.0, 1.0)
+        gauge_x = 10
+        gauge_y = 10 # Position at top-left
+        gauge_width = 200
+        gauge_height = 40
+
+        if battery_ratio >= 0.7: color = (0, 255, 0) # Green
+        elif battery_ratio >= 0.3: color = (255, 255, 0) # Yellow
+        else: color = (255, 0, 0) # Red
+
+        pygame.draw.rect(self.screen, (0, 0, 0), (gauge_x, gauge_y, gauge_width, gauge_height), 1)
+        filled_width = int((gauge_width - 2) * battery_ratio)
+        if filled_width > 0:
+             pygame.draw.rect(self.screen, color, (gauge_x + 1, gauge_y + 1, filled_width, gauge_height - 2))
+
+    def _render_cooldown_indicator(self):
+        """Draws an indicator when battery refill is on cooldown."""
+        if not self.screen or not self.font or self.battery_cooldown <= 0: return
+
+        indicator_x = 220 # Position next to battery gauge
+        indicator_y = 20
+        radius = 10
+
+        pygame.draw.circle(self.screen, (255, 140, 0), (indicator_x + radius, indicator_y + radius), radius) # Orange circle
+
+    def _render_package(self):
+        """Renders the package location."""
+        if not self.screen: return
+
+        package_screen_x = int(self.x_package)
+        package_screen_y = int(self.window_size - self.y_package) # Convert y
+        # Calculate radius based on normalized threshold
+        radius_pixels = int(self.package_collect_threshold * (self.window_size / 2))
+
+        surface = pygame.Surface((radius_pixels * 2, radius_pixels * 2), pygame.SRCALPHA)
+        pygame.draw.circle(surface, (0, 0, 255, 100), (radius_pixels, radius_pixels), radius_pixels) # Blue, semi-transparent
+        self.screen.blit(surface, (package_screen_x - radius_pixels, package_screen_y - radius_pixels))
+
     def _render_target(self):
         """Renders the target marker."""
-        if not self.drone: return
+        if not self.target_enabled or not self.drone: return
         target_screen_x = int(self.x_target)
         target_screen_y = int(self.window_size - self.y_target) # Convert y
         pygame.draw.circle(self.screen, (255, 0, 0), (target_screen_x, target_screen_y), 5) # Red circle
@@ -629,9 +834,21 @@ class Drone2dEnv(gym.Env):
     # --- Point Manipulation Helpers ---
     def change_target_point(self, world_x: float, world_y: float):
         """Sets the target position."""
+        if not self.target_enabled or not self.change_target:
+            return
+        self._in_target_zone = False
         self.x_target = world_x
         self.y_target = world_y
         print(f"Target changed to: ({world_x:.1f}, {world_y:.1f})")
+
+    def change_battery_point(self, world_x: float, world_y: float):
+        if self.battery_enabled and self.change_battery_on_click:
+            self.x_battery, self.y_battery = world_x, world_y
+
+    def change_package_point(self, world_x: float, world_y: float):
+        if self.package_enabled and self.change_package:
+            self.x_package, self.y_package = world_x, world_y
+            self.package_collected = False
 
     def distance_drone_to_world(self, world_x: float, world_y: float) -> float:
         """Calculates distance from drone center to a world point."""
@@ -644,6 +861,36 @@ class Drone2dEnv(gym.Env):
         obs = self.get_observation()
         drone_norm_x, drone_norm_y = obs[4:6]
         return distance_normalized(drone_norm_x, drone_norm_y, norm_x, norm_y)
+
+
+class Drone2dRunEnv(Drone2dEnv):
+    """Reward fast flight in any direction."""
+
+    def _calculate_reward(self, obs, reached_target, picked_up, delivered) -> float:
+        return float(np.hypot(obs[0], obs[1]))
+
+
+class Drone2dHoverEnv(Drone2dEnv):
+    """Reward stationary flight."""
+
+    def _calculate_reward(self, obs, reached_target, picked_up, delivered) -> float:
+        speed = np.linalg.norm(obs[:3])
+        return float(np.exp(-10.0 * speed))
+
+
+class Drone2dNavigationEnv(Drone2dEnv):
+    """Reward flying to the target."""
+
+    scene_defaults = (False, True, False)
+    terminate_on_target = True
+
+    def _calculate_reward(self, obs, reached_target, picked_up, delivered) -> float:
+        if not self.target_enabled:
+            return 0.0
+        distance = distance_normalized(*obs[4:6], *obs[6:8])
+        return float(np.exp(-self.reward_distance_beta * distance)) + (
+            self.reward_goal if reached_target else 0.0
+        )
 
 
 if __name__ == '__main__':

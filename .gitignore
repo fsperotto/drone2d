@@ -2,3 +2,5 @@ __pycache__
 *.pyc
 *.egg-info
 runs
+/.venv/
+/init.sh

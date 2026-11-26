@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import ast
 
 def parse_env_kwargs(sys_argv):
@@ -48,3 +49,53 @@ def parse_env_kwargs(sys_argv):
             i += 1 # Increment i to the next argument
 
     return env_kwargs, modified_sys_argv
+
+
+
+
+CONTINUOUS_TASKS = {
+    "base": "Drone2D-v0",
+    "hover": "Drone2D-hover-v0",
+    "run": "Drone2D-run-v0",
+    "target": "Drone2D-navigation-v0",
+    "survive": "Drone2D-budget-v0",
+    "survival": "Drone2D-v0",
+    "navigation": "Drone2D-navigation-v0",
+    "budget": "Drone2D-budget-v0",
+    "delivery": "Drone2D-budget-package-v0",
+}
+DISCRETE_TASKS = {
+    "survive": "Drone2D-budget-hierarchical-v0",
+    "budget": "Drone2D-budget-hierarchical-v0",
+    "delivery": "Drone2D-budget-package-hierarchical-v0",
+}
+
+
+@dataclass(kw_only=True)
+class SceneOptions:
+    continual: bool = False
+    """Respawn objects after use and continue after reaching the target."""
+    battery: bool = True
+    """Enable battery usage and the charging station."""
+    target: bool = True
+    """Enable the target."""
+    package: bool = True
+    """Enable package pickup and delivery."""
+
+
+def task_environment(env_id, task, tasks, default):
+    """Resolve a CLI task alias while keeping existing environment IDs usable."""
+    if task is not None:
+        expected = tasks[task]
+        if env_id is not None and env_id != expected:
+            raise ValueError(f"--task {task} selects {expected}, which conflicts with --env-id {env_id}")
+        return expected
+    return env_id or tasks[default]
+
+
+def scene_kwargs(args, kwargs, argv):
+    if args.env_id in CONTINUOUS_TASKS.values() or args.env_id in DISCRETE_TASKS.values():
+        for key in ("battery", "target", "package", "continual"):
+            if f"--{key}" in argv or f"--no-{key}" in argv:
+                kwargs[key] = getattr(args, key)
+    return kwargs

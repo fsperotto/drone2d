@@ -2,9 +2,12 @@ import os
 import sys
 import random
 import time
+from pathlib import Path
+from typing import Literal
 from dataclasses import dataclass, replace
 
 import gymnasium as gym
+from gymnasium.wrappers.vector import DictInfoToList
 import numpy as np
 import torch
 import torch.nn as nn
@@ -15,15 +18,19 @@ from torch.utils.tensorboard import SummaryWriter
 import torch.nn.functional as F
 from torch.utils.data import TensorDataset, DataLoader
 
-import safe_transfer.environments
-from safe_transfer.nn import layer_init
-from safe_transfer.parser import parse_env_kwargs
-from safe_transfer.nn import AgentDiscrete as Agent
-from safe_transfer.ewc import consolidate_params, estimate_fisher, ewc_penalty
+import drone2d.environments
+from drone2d.nn import layer_init
+from drone2d.nn import load_drone_checkpoint
+from drone2d.parser import DISCRETE_TASKS, SceneOptions, parse_env_kwargs, scene_kwargs, task_environment
+from drone2d.nn import AgentDiscrete as Agent
+from drone2d.ewc import consolidate_params, estimate_fisher, ewc_penalty
+from drone2d.training import export_training
 
 
 @dataclass
-class Args:
+class Args(SceneOptions):
+    target_dir: Path | None = None
+    """Directory for the final model, episode JSON, training configuration, and learning curve PNG."""
     exp_name: str = os.path.basename(__file__)[: -len(".py")]
     """the name of this experiment"""
     seed: int = 1
@@ -40,8 +47,8 @@ class Args:
     """the entity (team) of wandb's project"""
 
     # Algorithm specific arguments
-    env_id: str = "Drone2D-v0"
-    """the id of the environment"""
+    env_id: str | None = None  # Gymnasium environment ID
+    task: Literal["survive", "delivery", "budget"] | None = None  # Drone reward task
     pretrained_env_id: str = None
     """the id of the environment the pretrained model was trained on. Defaults to env_id if None"""
     total_timesteps: int = 500000
@@ -111,17 +118,18 @@ def make_env(args):
     def thunk():
         env = gym.make(args.env_id, **args.env_kwargs)
         env = gym.wrappers.FlattenObservation(env)  # deal with dm_control's Dict observation space
-        env = gym.wrappers.RecordEpisodeStatistics(env, deque_size=1)
+        env = gym.wrappers.RecordEpisodeStatistics(env, buffer_length=1)
         return env
     return thunk
 
 if __name__ == "__main__":
-    args = Args()
     env_kwargs, remaining_argv = parse_env_kwargs(sys.argv[1:])
-    args.env_kwargs = env_kwargs
-    sys.argv = [sys.argv[0]] + remaining_argv
-    args = tyro.cli(Args)
-    args.env_kwargs = env_kwargs # Re-assign env_kwargs to args.env_kwargs to ensure they are not overwritten by tyro if accidentally included in standard args
+    args = tyro.cli(Args, args=remaining_argv)
+    try:
+        args.env_id = task_environment(args.env_id, args.task, DISCRETE_TASKS, "budget")
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    args.env_kwargs = scene_kwargs(args, env_kwargs, remaining_argv)
     print("Env Kwargs:", args.env_kwargs) # Print parsed env_kwargs for verification
 
     args.batch_size = int(args.num_envs * args.num_steps)
@@ -155,23 +163,26 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() and args.cuda else "cpu")
 
     # env setup
-    envs = gym.vector.SyncVectorEnv(
+    envs = DictInfoToList(gym.vector.SyncVectorEnv(
         [make_env(args) for _ in range(args.num_envs)],
-    )
+        autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
+    ))
     assert isinstance(envs.single_action_space, gym.spaces.Discrete), "only discrete action space is supported"
 
     pretrained_agent = None
     if args.pretrained_model_path:
-        pretrained_env_id_to_use = args.pretrained_env_id if args.pretrained_env_id else args.env_id # Use pretrained_env_id if provided, else default to current env_id
-        args_pretrained = replace(args, env_id=args.pretrained_env_id)
+        pretrained_env_id_to_use = args.pretrained_env_id or args.env_id
+        args_pretrained = replace(args, env_id=pretrained_env_id_to_use)
         args_pretrained.env_kwargs = args.env_kwargs.copy()
-        args_pretrained.env_kwargs['low_level_policies_paths'].pop()
-        args_pretrained.env_kwargs['env_ids'].pop()
-        if 'reward_package' in list(args_pretrained.env_kwargs.keys()):
-            del args_pretrained.env_kwargs['reward_package']
+        if pretrained_env_id_to_use != args.env_id:
+            for key in ("low_level_policies_paths", "env_ids"):
+                if key in args_pretrained.env_kwargs:
+                    args_pretrained.env_kwargs[key] = args_pretrained.env_kwargs[key][:-1]
+            args_pretrained.env_kwargs.pop("reward_package", None)
         pretrained_agent_env = gym.vector.SyncVectorEnv([make_env(args_pretrained)]) # Dummy env for pretrained agent
         pretrained_agent = Agent(pretrained_agent_env).to(device) # Create dummy agent to load weights
-        pretrained_agent.load_state_dict(torch.load(args.pretrained_model_path, map_location=device)['model_state_dict'])
+        checkpoint = torch.load(args.pretrained_model_path, map_location=device)
+        load_drone_checkpoint(pretrained_agent, checkpoint['model_state_dict'])
         pretrained_agent.eval()
         print(f"Loaded pretrained model from: {args.pretrained_model_path} trained on env_id: {pretrained_env_id_to_use}")
 
@@ -190,7 +201,10 @@ if __name__ == "__main__":
             # Collect data using the initialized agent
             ewc_obs_list = []
             ewc_action_list = []
-            temp_envs = gym.vector.SyncVectorEnv([make_env(args) for _ in range(args.num_envs)])
+            temp_envs = gym.vector.SyncVectorEnv(
+                [make_env(args) for _ in range(args.num_envs)],
+                autoreset_mode=gym.vector.AutoresetMode.SAME_STEP,
+            )
             temp_next_obs, _ = temp_envs.reset(seed=args.seed + 1)
             temp_next_obs = torch.Tensor(temp_next_obs).to(device)
             collected_samples = 0
@@ -204,18 +218,8 @@ if __name__ == "__main__":
                     ewc_action_list.append(action.cpu())
 
                     # Step temporary environment
-                    temp_next_obs_np, _, temp_term, temp_trunc, _ = temp_envs.step(action.cpu().numpy())
-                    temp_done = np.logical_or(temp_term, temp_trunc)
+                    temp_next_obs_np, _, _, _, _ = temp_envs.step(action.cpu().numpy())
                     collected_samples += args.num_envs
-
-                    # Reset only the environments that are done
-                    done_indices = np.where(temp_done)[0]
-                    if done_indices.size > 0:
-                        reset_observations, _ = temp_envs.reset(
-                            seed=args.seed + collected_samples,
-                            options={'indices': done_indices}
-                        )
-                        temp_next_obs_np[done_indices] = reset_observations[done_indices]
                     temp_next_obs = torch.Tensor(temp_next_obs_np).to(device)
 
             temp_envs.close()
@@ -255,14 +259,15 @@ if __name__ == "__main__":
     # TRY NOT TO MODIFY: start the game
     global_step = 0
     start_time = time.time()
-    next_obs, infos = envs.reset(seed=args.seed)
+    next_obs, reset_infos = envs.reset(seed=args.seed)
     next_obs = torch.Tensor(next_obs).to(device)
     next_done = torch.zeros(args.num_envs).to(device)
 
     # Add episode logging accumulators
+    training_episodes = []
     episode_returns = []
     episode_lengths = []
-    episode_stats = {k: [] for k in infos.keys() if k[0] != '_'}
+    episode_stats = {key: [] for info in reset_infos for key in info if not key.startswith('_')}
 
     for iteration in range(1, args.num_iterations + 1):
         # Annealing the rate if instructed to do so.
@@ -285,7 +290,7 @@ if __name__ == "__main__":
                 if not args.guided_exploration:
                     action, logprob, _, value, categorical_target = agent.get_action_and_value(next_obs, return_categorical=True)
                     if args.bypass_action:
-                        action_source, _, _, _ = pretrained_agent.get_action_and_value(next_obs[:, :-3])
+                        action_source, _, _, _ = pretrained_agent.get_action_and_value(next_obs)
                         action_go_to_battery_index = 1
                         battery_action_tensor = torch.tensor(action_go_to_battery_index, device=device)
                         override_mask = (action_source == action_go_to_battery_index)
@@ -293,9 +298,9 @@ if __name__ == "__main__":
                         logprob = categorical_target.log_prob(action)
                 else:
                     _, _, _,value, categorical_target = agent.get_action_and_value(next_obs, return_categorical=True)
-                    _, _, _, _, categorical_source = pretrained_agent.get_action_and_value(next_obs[:, :-3], return_categorical=True)
+                    _, _, _, _, categorical_source = pretrained_agent.get_action_and_value(next_obs, return_categorical=True)
                     action_probs_target = categorical_target.probs
-                    action_probs_source = categorical_source.probs.cpu()
+                    action_probs_source = categorical_source.probs
                     action_probs_source = F.pad(action_probs_source, (0, action_probs_target.shape[1] - action_probs_source.shape[1]))
                     probs_blended = (1 - guide_weight) * action_probs_target + guide_weight * action_probs_source
                     categorical = Categorical(probs_blended)
@@ -311,35 +316,44 @@ if __name__ == "__main__":
             next_obs, reward, terminations, truncations, infos = envs.step(action.cpu().numpy())
             # Determine done status using termination and truncation flags
             current_done = np.logical_or(terminations, truncations)
-            rewards[step] = torch.tensor(reward).to(device).view(-1)
-            next_obs, next_done = torch.Tensor(next_obs).to(device), torch.Tensor(next_done).to(device)
+            rewards[step] = torch.as_tensor(reward, dtype=torch.float32, device=device)
+            next_obs = torch.as_tensor(next_obs, dtype=torch.float32, device=device)
+            next_done = torch.as_tensor(current_done, dtype=torch.float32, device=device)
 
-            # Loop over each environment index
-            for idx in range(args.num_envs):
-                # When an episode is done and hasn't been logged yet:
-                if current_done[idx]:
-                    info = None
-                    if "final_info" in infos and idx < len(infos["final_info"]):
-                        info = infos["final_info"][idx]
-                    elif idx < len(infos):  # fallback if infos is a list of dicts
-                        info = infos[idx]
+            # Bootstrap time limits from the final observation before autoreset.
+            time_limits = np.flatnonzero(truncations & ~terminations)
+            if time_limits.size:
+                final_obs = np.stack([infos[idx]["final_obs"] for idx in time_limits])
+                with torch.no_grad():
+                    final_values = agent.get_value(
+                        torch.as_tensor(final_obs, dtype=torch.float32, device=device)
+                    ).flatten()
+                rewards[step, time_limits] += args.gamma * final_values
 
-                    if info and "episode" in info:
-                        episode_returns.append(info["episode"]["r"])
-                        episode_lengths.append(info["episode"]["l"])
-                        for k in episode_stats.keys():
-                            episode_stats[k].append(info.get(k, 0))
-                            if len(episode_returns) >= args.episode_log_interval:
-                                avg_return = np.mean(episode_returns)
-                                avg_length = np.mean(episode_lengths)
-                                writer.add_scalar("charts/episodic_return", avg_return, global_step)
-                                writer.add_scalar("charts/episodic_length", avg_length, global_step)
-                                episode_returns.clear()
-                                episode_lengths.clear()
-                                for k in episode_stats.keys():
-                                    avg_stat = np.mean(episode_stats[k])
-                                    writer.add_scalar(f"charts/{k}", avg_stat, global_step)
-                                    episode_stats[k].clear()
+            for idx in np.flatnonzero(current_done):
+                info = infos[idx]["final_info"]
+                episode = info.get("episode")
+                if episode is None:
+                    continue
+                if args.target_dir is not None:
+                    training_episodes.append({
+                        "step": global_step,
+                        "return": float(episode["r"]),
+                        "length": int(episode["l"]),
+                    })
+                episode_returns.append(episode["r"])
+                episode_lengths.append(episode["l"])
+                for key, samples in episode_stats.items():
+                    samples.append(info.get(key, 0))
+
+                if len(episode_returns) >= args.episode_log_interval:
+                    writer.add_scalar("charts/episodic_return", np.mean(episode_returns), global_step)
+                    writer.add_scalar("charts/episodic_length", np.mean(episode_lengths), global_step)
+                    episode_returns.clear()
+                    episode_lengths.clear()
+                    for key, samples in episode_stats.items():
+                        writer.add_scalar(f"charts/{key}", np.mean(samples), global_step)
+                        samples.clear()
 
             # Save checkpoint if we've reached the interval
             if global_step >= next_checkpoint_step:
@@ -457,6 +471,18 @@ if __name__ == "__main__":
         if args.ewc and ewc_losses:
             writer.add_scalar("losses/ewc_penalty", np.mean(ewc_losses), global_step)
 
+    if args.target_dir is not None:
+        config = {**vars(args), "device": str(device)}
+        environment = envs.unwrapped.envs[0].unwrapped
+        if hasattr(environment, "scene_defaults"):
+            config["env_kwargs"] = {
+                **args.env_kwargs,
+                "battery": environment.battery_enabled,
+                "target": environment.target_enabled,
+                "package": environment.package_enabled,
+                "continual": environment.continual,
+            }
+
     envs.close()
     writer.close()
 
@@ -466,3 +492,6 @@ if __name__ == "__main__":
         'model_state_dict': agent.state_dict(),
         'optimizer_state_dict': optimizer.state_dict(),
     }, checkpoint_path)
+
+    if args.target_dir is not None:
+        export_training(args.target_dir, checkpoint_path, "manager.pt", training_episodes, config)

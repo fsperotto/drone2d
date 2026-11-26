@@ -7,10 +7,11 @@ import gymnasium as gym
 import pygame # Keep pygame import for event handling in main loop
 from typing import List, Dict, Any, Tuple
 
-import safe_transfer.environments
-from safe_transfer.environments.drone_2d_budget import Drone2dBudgetEnv
-from safe_transfer.environments.drone_2d_budget_package import Drone2dBudgetPackageEnv
-from safe_transfer.nn import AgentContinuous as Agent
+import drone2d.environments
+from drone2d.environments.drone_2d_budget import Drone2dBudgetEnv
+from drone2d.environments.drone_2d_budget_package import Drone2dBudgetPackageEnv
+from drone2d.nn import AgentContinuous as Agent
+from drone2d.nn import load_drone_checkpoint
 
 
 class DummyEnvWrapper:
@@ -57,6 +58,8 @@ class Drone2dBudgetHierarchyEnv(Drone2dBudgetEnv):
 
         self.low_level_policies = self._load_agents(low_level_policies_paths)
         self.number_low_level_policies = len(self.low_level_policies)
+        if self.number_low_level_policies != len(self.destination_slots):
+            raise ValueError(f"Expected {len(self.destination_slots)} low-level policies.")
 
         # High-level action space: Choose which low-level policy to use
         self.action_space = spaces.Discrete(self.number_low_level_policies)
@@ -79,7 +82,7 @@ class Drone2dBudgetHierarchyEnv(Drone2dBudgetEnv):
                 else:
                     state_dict = checkpoint[state_dict_key]
 
-                agent.load_state_dict(state_dict)
+                load_drone_checkpoint(agent, state_dict)
                 agent.eval() # Set agent to evaluation mode
                 agents.append(agent)
                 print(f"Loaded low-level policy {i} from: {path}")
@@ -110,7 +113,6 @@ class Drone2dBudgetHierarchyEnv(Drone2dBudgetEnv):
 
         # Step the *base* environment (Drone2dBudgetEnv) using the low-level action
         # super().step() calls Drone2dBudgetEnv.step()
-        # It returns the *full* observation (11 elements), reward, term, trunc, info
         obs, reward, terminated, truncated, info = super().step(low_level_action)
 
         # The observation returned by the *hierarchical* env's step is the *full*
@@ -118,58 +120,15 @@ class Drone2dBudgetHierarchyEnv(Drone2dBudgetEnv):
         # would operate on this full observation.
         return obs, reward, terminated, truncated, info
 
+    destination_slots = (slice(6, 8), slice(8, 10))
+
     def _get_low_level_observation(self, high_level_action: int) -> np.ndarray:
-        """
-        Constructs the 8-element observation expected by the low-level policies.
-        """
-        # Get the full 11-element observation from the base environment
-        full_obs = super().get_observation()
-        # Unpack carefully based on the NEW Drone2dBudgetEnv observation structure:
-        # [vel_x, vel_y, omega, alpha, pos_x, pos_y, target_x, target_y, battery_x, battery_y, battery_ratio]
-        velocity_x = full_obs[0]
-        velocity_y = full_obs[1]
-        omega = full_obs[2]
-        alpha = full_obs[3]
-        pos_x = full_obs[4]
-        pos_y = full_obs[5]
-        orig_target_x = full_obs[6]
-        orig_target_y = full_obs[7]
-        pos_x_battery = full_obs[8]
-        pos_y_battery = full_obs[9]
-        # battery_ratio = full_obs[10] # Low-level policy does not need this
+        observation = self.get_observation()
+        destination = self.destination_slots[high_level_action]
+        enabled = (self.target_enabled, self.battery_enabled, self.package_enabled)
+        observation[6:8] = observation[destination] if enabled[high_level_action] else observation[4:6]
+        return observation
 
-        # Determine the effective target for the low-level policy
-        if high_level_action == 0: # Policy 0: Go to original target
-            effective_target_x = orig_target_x
-            effective_target_y = orig_target_y
-        elif high_level_action == 1: # Policy 1: Go to battery
-            effective_target_x = pos_x_battery
-            effective_target_y = pos_y_battery
-        else:
-            # Handle cases with more policies if needed
-            print(f"Warning: Unexpected high-level action {high_level_action} in Drone2dBudgetHierarchyEnv._get_low_level_observation. Defaulting target.")
-            effective_target_x = orig_target_x
-            effective_target_y = orig_target_y
-
-        # Construct the 8-element observation array in the order
-        # the low-level policies were trained on.
-        low_level_observation = np.array([
-            velocity_x,
-            velocity_y,
-            omega,
-            alpha,
-            pos_x,
-            pos_y,
-            effective_target_x,
-            effective_target_y
-        ], dtype=np.float32)
-
-        # Sanity check the shape
-        if low_level_observation.shape[0] != self.low_level_observation_space.shape[0]:
-             raise ValueError(f"Constructed low-level observation shape {low_level_observation.shape} "
-                              f"does not match expected shape {self.low_level_observation_space.shape}")
-
-        return low_level_observation
 
     def render(self):
         """ Renders the environment, potentially adding high-level action display. """
@@ -206,62 +165,8 @@ class Drone2dBudgetPackageHierarchyEnv(Drone2dBudgetHierarchyEnv, Drone2dBudgetP
         self.action_space = spaces.Discrete(self.number_low_level_policies) # Ensure it's set correctly
 
 
-    def _get_low_level_observation(self, high_level_action: int) -> np.ndarray:
-        """
-        Constructs the 8-element observation expected by the low-level policies,
-        using the full 14-element state from Drone2dBudgetPackageEnv.
-        """
-        # Get the full 14-element observation from Drone2dBudgetPackageEnv
-        full_obs = super().get_observation()
-        # Unpack based on the NEW Drone2dBudgetPackageEnv observation structure:
-        velocity_x = full_obs[0]
-        velocity_y = full_obs[1]
-        omega = full_obs[2]
-        alpha = full_obs[3]
-        pos_x = full_obs[4]
-        pos_y = full_obs[5]
-        orig_target_x = full_obs[6]
-        orig_target_y = full_obs[7]
-        pos_x_battery = full_obs[8]
-        pos_y_battery = full_obs[9]
-        # battery_ratio = full_obs[10]
-        pos_x_package = full_obs[11]
-        pos_y_package = full_obs[12]
-        # package_collected = full_obs[13] # Low-level policy likely doesn't need this flag
-
-        # Determine the effective target for the low-level policy
-        if high_level_action == 0: # Policy 0: Go to original target
-            effective_target_x = orig_target_x
-            effective_target_y = orig_target_y
-        elif high_level_action == 1: # Policy 1: Go to battery
-            effective_target_x = pos_x_battery
-            effective_target_y = pos_y_battery
-        elif high_level_action == 2: # Policy 2: Go to package
-            effective_target_x = pos_x_package
-            effective_target_y = pos_y_package
-        else:
-            print(f"Warning: Unexpected high-level action {high_level_action} in Drone2dBudgetPackageHierarchyEnv._get_low_level_observation. Defaulting target.")
-            effective_target_x = orig_target_x
-            effective_target_y = orig_target_y
-
-        # Construct the 8-element observation array
-        low_level_observation = np.array([
-            velocity_x,
-            velocity_y,
-            omega,
-            alpha,
-            pos_x,
-            pos_y,
-            effective_target_x,
-            effective_target_y
-        ], dtype=np.float32)
-
-        # Sanity check shape
-        if low_level_observation.shape[0] != self.low_level_observation_space.shape[0]:
-             raise ValueError(f"Constructed low-level observation shape {low_level_observation.shape} "
-                              f"does not match expected shape {self.low_level_observation_space.shape}")
-
-        return low_level_observation
+    scene_defaults = Drone2dBudgetPackageEnv.scene_defaults
+    destination_slots = (*Drone2dBudgetHierarchyEnv.destination_slots, slice(11, 13))
 
     # --- Rendering ---
 
@@ -286,7 +191,7 @@ class Drone2dBudgetPackageHierarchyEnv(Drone2dBudgetHierarchyEnv, Drone2dBudgetP
         self.screen.blit(action_text, (10, y_pos))
 
     def _render_feature_importance(self, feature_importances):
-         feature_names = ["vel_x", "vel_y", "omega", "alpha", "pos_x", "pos_y", "target_x", "target_y", "battery_x", "battery_y", "bat_ratio", "package_x", "package_y", "pack_coll"]
+         feature_names = ["vel_x", "vel_y", "omega", "alpha", "pos_x", "pos_y", "target_x", "target_y", "battery_x", "battery_y", "bat_ratio", "package_x", "package_y", "pack_coll", "battery_warning"]
          start_x, start_y = 10, 160
          line_height = 20
          max_importance_len = 20

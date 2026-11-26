@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+
+pretrain_all_from_scratch() (
+    local project_dir task
+    project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" || return "$?"
+    cd -- "$project_dir" || return "$?"
+
+    for task in base hover run target survive delivery; do
+        printf 'Training %s from scratch\n' "$task"
+        python train_continuous.py --task "$task" --total-timesteps 1000000 \
+            --target-dir "pretrained/$task" || return "$?"
+    done
+)
+
+pretrain_all_from_scratch

@@ -205,3 +205,16 @@ class AgentDiscrete(nn.Module):
                 critic_layer.weight[neuron_index] = critic_layer.weight[neuron_index].detach()
                 critic_layer.weight[neuron_index].requires_grad = False
             critic_layer.bias.requires_grad = False  # Freeze bias as well
+
+def load_drone_checkpoint(agent, state_dict, *, strict=True):
+    """Preserve legacy checkpoint inputs when loading into the shared scene space."""
+    state_dict = state_dict.copy()
+    for name in ("actor.0.weight", "actor_mean.0.weight", "critic.0.weight"):
+        if name not in state_dict:
+            continue
+        weights = state_dict[name]
+        expected = agent.get_parameter(name)
+        if expected.shape[1] == 15 and weights.shape[1] in (8, 11, 14):
+            padding = weights.new_zeros((weights.shape[0], 15 - weights.shape[1]))
+            state_dict[name] = torch.cat((weights, padding), dim=1)
+    agent.load_state_dict(state_dict, strict=strict)

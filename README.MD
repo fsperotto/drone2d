@@ -53,6 +53,7 @@ The primary goal of this repository is for reviewers to verify the reproducibili
 - Operating system: Linux (tested on Ubuntu 20.04 and Rocky Linux 8.4), should work on Windows and Mac OS.
 - Python version: tested with Python 3.12.3 but other versions of Python 3.X should work.
 - Package Manager: Pip
+- Gymnasium 1.1 or newer is installed as a project dependency.
 
 ### Setup
 
@@ -61,16 +62,16 @@ The primary goal of this repository is for reviewers to verify the reproducibili
 ```bash
 # Download the repository (anonymous git doesn't handle cloning) and extract it
 # You can also manually download it by clicking Download Repository
-curl https://anonymous.4open.science/api/repo/safe_hierarchical_transfer/zip --output safe_transfer.zip
-unzip safe_transfer.zip -d safe_transfer/
-rm safe_transfer.zip
+curl https://anonymous.4open.science/api/repo/safe_hierarchical_transfer/zip --output drone2d.zip
+unzip drone2d.zip -d drone2d/
+rm drone2d.zip
 
 # (Optional) Create and activate the virtual environment
-python -m venv safe_transfer_venv
-source safe_transfer_venv/bin/activate
+python -m venv drone2d_venv
+source drone2d_venv/bin/activate
 
 # Navigate to the repository folder
-cd safe_transfer/
+cd drone2d/
 
 # Install the package (optionally as editable)
 pip install -e .
@@ -79,6 +80,31 @@ pip install -e .
 ## Usage
 
 Experiments are run using the `train_*.py` and `visualize_*.py` scripts. Configuration is primarily done via command-line arguments using the library `tyro`. Environment-specific parameters are passed using the `--env.` prefix (for example `--env.n_steps 2000` or `--env.render_path False`).
+
+### Reward tasks and scene controls
+
+The continuous scripts accept `--task base` (default), `hover`, `run`, `target`, `survive`, or `delivery`. All four tasks share the delivery simulator and the same two continuous motor commands.
+
+| Task | Gymnasium ID | Reward during flight |
+| --- | --- | --- |
+| `base` | `Drone2D-v0` | Zero. Failures incur a penalty. |
+| `hover` | `Drone2D-hover-v0` | Approach zero linear and angular velocity for up to +1 per step. |
+| `run` | `Drone2D-run-v0` | Increase linear speed in any direction. |
+| `target` | `Drone2D-navigation-v0` | Approach and reach the target. |
+| `survive` | `Drone2D-budget-v0` | Approach the target, or approach the recharger when the battery is low. |
+| `delivery` | `Drone2D-budget-package-v0` | Pick up and deliver the package, with recharging favored when the battery is low. |
+
+The flat observation contains 15 floats in this order:
+
+1. Drone velocity x/y, angular velocity, angle, and position x/y
+2. Target position x/y, recharger position x/y, and battery level
+3. Package position x/y, package-collected flag, and battery-warning flag
+
+Positions use normalized Cartesian coordinates. Both flags are encoded as `0.0` or `1.0`. By default, `base`, `hover`, and `run` hide all objects, `target` shows only the target, `survive` shows the target and recharger, and `delivery` shows all three. The positive and negative CLI flags override these defaults. Use `--no-target`, `--no-package`, or `--no-battery` to disable an object and hide it in the viewer. Its position stays at `(0, 0)` in the observation. With `--no-battery`, the level stays at `1.0` and the warning stays off. The matching environment constructor options are `target`, `package`, and `battery`.
+
+By default, objects stay at their positions after use, and reaching the target ends a `target` episode with a positive reward. With `--continual`, used objects respawn at random positions and reaching the target keeps the episode running.
+
+The discrete scripts keep the existing hierarchical manager actions and accept `--task budget` or `--task delivery`. The scripts load bundled checkpoints by adding zero weights for the new observation inputs.
 
 ### Visualize trained policies
 
@@ -89,7 +115,7 @@ To visualize the behavior of these policies, one can use the following commands.
 **Visualize the worker policy:**
 ```bash
 python visualize_continuous.py  \
-    --env_id Drone2D-v0 \
+    --task navigation \
     --num_episodes 10 \
     --model_path checkpoints/worker.pt
 ```
@@ -117,6 +143,19 @@ python visualize_discrete.py \
 ```
 > You can change the location of the red target point with a left click, the battery with a right click and the package with a middle click.
 
+### Export training artifacts
+
+Pass an output directory to either trainer to save the final model, per-episode
+returns and lengths in `learning_curves.json`, the plot in `learning_curves.png`,
+and the environment options, PPO settings, seed, and device in `config.json`.
+
+```bash
+python train_continuous.py --task hover --target-dir results/hover
+```
+
+The continuous trainer exports `worker.pt` and the discrete trainer exports
+`manager.pt`. Checkpoints and TensorBoard logs are still saved under `runs/`.
+
 ### Retrain from scratch
 
 #### 1. Worker Pre-training
@@ -125,13 +164,13 @@ This step trains the low-level worker policy responsible for basic navigation. T
 
 ```bash
 python train_continuous.py \
-    --env-id Drone2D-v0 \
+    --task navigation \
     --total-timesteps 200_000_000 \
     --seed 0 \
     --exp-name worker_training
 ```
 
-*   This will save checkpoints in `runs/Drone2D-v0/worker_training__[your_seed]__[timestamp]/checkpoints/`.
+*   This will save checkpoints in `runs/Drone2D-navigation-v0/worker_training__[your_seed]__[timestamp]/checkpoints/`.
 *   Identify the final checkpoint. We will refer to this path as `checkpoints/worker.pt`.
 
 #### 2. Source Manager Training
@@ -140,7 +179,7 @@ This step trains the high-level manager policy for the source task (e.g., "Reach
 
 ```bash
 python train_discrete.py \
-    --env-id Drone2D-budget-package-hierarchical-v0 \
+    --task budget \
     --env.low_level_policies_paths '["checkpoints/worker.pt","checkpoints/worker.pt"]' \
     --env.env_ids '["Drone2D-v0", "Drone2D-v0"]' \
     --total-timesteps 50_000_000 \
@@ -213,12 +252,14 @@ python visualize_discrete.py \
 ```
 .
 ├── README.md
-├── setup.py                    # Installation script
+├── pyproject.toml              # Build configuration
+├── setup.cfg                   # Package metadata and dependencies
+├── setup.py                    # Compatibility entry point
 ├── checkpoints/                # Trained model checkpoints
 │   ├── worker.pt               # Pre-trained worker model
 │   └── source_manager.pt       # Pre-trained source manager model
 ├── src/
-│   └── safe_transfer/          # Main package source code
+│   └── drone2d/          # Main package source code
 │       ├── __init__.py
 │       ├── environments/       # Custom Gymnasium environments
 │       │   ├── __init__.py

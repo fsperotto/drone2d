@@ -1,5 +1,6 @@
 import sys
 import random
+from typing import Literal
 from dataclasses import dataclass
 
 import torch
@@ -9,15 +10,17 @@ import gymnasium as gym
 import pandas as pd
 import tyro
 
-import safe_transfer.environments
-from safe_transfer.nn import AgentDiscrete as Agent
-from safe_transfer.parser import parse_env_kwargs
+import drone2d.environments
+from drone2d.nn import AgentDiscrete as Agent
+from drone2d.nn import load_drone_checkpoint
+from drone2d.parser import DISCRETE_TASKS, SceneOptions, parse_env_kwargs, scene_kwargs, task_environment
 
 
-@dataclass
-class Args:
+@dataclass(kw_only=True)
+class Args(SceneOptions):
     """Script arguments"""
-    env_id: str                      # ID of the Gymnasium environment
+    env_id: str | None = None  # Gymnasium environment ID
+    task: Literal["survive", "delivery", "budget"] | None = None  # Drone reward task
     model_path: str                  # Path to the trained model checkpoint
     num_episodes: int = 5            # Number of episodes to run
     eval: bool = False               # If True, run evaluation mode (no rendering, saves results)
@@ -43,7 +46,7 @@ def visualize_agent(args: Args):
     envs = gym.vector.SyncVectorEnv([lambda: gym.make(args.env_id, **args.env_kwargs)])
     agent = Agent(envs) # Initialize the standard feed-forward agent
     checkpoint = torch.load(args.model_path, map_location='cpu') # Load model weights
-    agent.load_state_dict(checkpoint["model_state_dict"], strict=False)
+    load_drone_checkpoint(agent, checkpoint["model_state_dict"], strict=False)
     agent.eval() # Set agent to evaluation mode (e.g., disable dropout)
 
     # Set seeds for reproducibility
@@ -95,7 +98,7 @@ def evaluate_agent(args: Args):
     envs = gym.vector.SyncVectorEnv([lambda: gym.make(args.env_id, **args.env_kwargs)])
     agent = Agent(envs)
     checkpoint = torch.load(args.model_path, map_location='cpu')
-    agent.load_state_dict(checkpoint["model_state_dict"])
+    load_drone_checkpoint(agent, checkpoint["model_state_dict"])
     agent.eval()
 
     results = [] # List to store results for each episode
@@ -185,10 +188,12 @@ def evaluate_agent(args: Args):
 if __name__ == "__main__":
     # Parse environment-specific keyword arguments first (for example, --env.n_steps 5000)
     env_kwargs, remaining_argv = parse_env_kwargs(sys.argv[1:])
-    # Parse the remaining standard arguments using tyro
     args = tyro.cli(Args, args=remaining_argv)
-    # Store the parsed environment kwargs in the args object
-    args.env_kwargs = env_kwargs
+    try:
+        args.env_id = task_environment(args.env_id, args.task, DISCRETE_TASKS, "budget")
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    args.env_kwargs = scene_kwargs(args, env_kwargs, remaining_argv)
     print("Environment ID:", args.env_id)
     print("Model Path:", args.model_path)
     print("Num Episodes:", args.num_episodes)
