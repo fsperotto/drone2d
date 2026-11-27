@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 from typing import Dict, Any, Tuple, List
@@ -353,6 +354,9 @@ class Drone2dEnv(gym.Env):
         """Survival has no positive reward."""
         return 0.0
 
+    def _failure_reward(self) -> float:
+        return self.penalty_ruin if self.info["ruin"] else self.penalty_crash
+
     def _update_battery(self, obs: np.ndarray):
         if not self.battery_enabled:
             return
@@ -455,7 +459,7 @@ class Drone2dEnv(gym.Env):
             obs[14] = level < self.battery_low_threshold
         terminated, truncated = self._check_termination(obs)
         if terminated:
-            reward = self.penalty_ruin if self.info["ruin"] else self.penalty_crash
+            reward = self._failure_reward()
         else:
             events = self._update_destinations(obs)
             reward = self._calculate_reward(obs, *events)
@@ -875,8 +879,66 @@ class Drone2dEnv(gym.Env):
 class Drone2dRunEnv(Drone2dEnv):
     """Reward fast flight in any direction."""
 
+    def __init__(
+        self, *args, fear: bool = False, fear_alpha: float = 1.0, fear_beta: float = 1.0,
+        fear_decay_steps: int | None = None, **kwargs
+    ):
+        if not math.isfinite(fear_alpha) or fear_alpha <= 0:
+            raise ValueError("fear_alpha must be a finite, positive time in seconds")
+        if not math.isfinite(fear_beta) or fear_beta < 0:
+            raise ValueError("fear_beta must be a finite, nonnegative penalty magnitude")
+        if fear_decay_steps is not None and (not fear or fear_decay_steps < 1):
+            raise ValueError("Fear decay requires fear and a positive step count")
+        super().__init__(*args, **kwargs)
+        self.fear = fear
+        self.fear_alpha = fear_alpha
+        self.fear_beta = fear_beta
+        self._fear_scale = fear_beta / math.expm1(1.0)
+        self._fear_decay_steps = fear_decay_steps
+        self._fear_steps_completed = 0
+        self._fear_factor = 1.0
+
+    def step(self, action):
+        if self._fear_decay_steps is None:
+            return super().step(action)
+
+        remaining = max(0, self._fear_decay_steps - 1 - self._fear_steps_completed)
+        self._fear_factor = remaining / max(1, self._fear_decay_steps - 1)
+        result = super().step(action)
+        self._fear_steps_completed += 1
+        return result
+
+    def _time_to_airspace_exit(self) -> float:
+        body = self.drone.frame_shape.body
+        x, y = body.position
+        vx, vy = body.velocity
+        limit = self.window_size
+        if not (0 < x < limit and 0 < y < limit):
+            return 0.0
+
+        # The first ray intersection is the smaller travel time to the two
+        # forward-facing walls. This is the distance along the ray / speed.
+        tau = math.inf
+        for position, velocity in ((x, vx), (y, vy)):
+            if velocity != 0:
+                wall = limit if velocity > 0 else 0.0
+                tau = min(tau, (wall - position) / velocity)
+        return tau
+
     def _calculate_reward(self, obs, reached_target, picked_up, delivered) -> float:
-        return float(np.hypot(obs[0], obs[1]))
+        reward = float(np.hypot(obs[0], obs[1]))
+        if self.fear and self._fear_factor > 0:
+            alpha = self.fear_alpha * self._fear_factor
+            tau = self._time_to_airspace_exit()
+            if tau < alpha:
+                reward -= self._fear_scale * self._fear_factor * math.expm1(1.0 - tau / alpha)
+        return reward
+
+    def _failure_reward(self) -> float:
+        reward = super()._failure_reward()
+        if self.fear and self.info["out_of_bounds"]:
+            reward -= self.fear_beta * self._fear_factor
+        return reward
 
 
 class Drone2dHoverEnv(Drone2dEnv):
@@ -888,18 +950,28 @@ class Drone2dHoverEnv(Drone2dEnv):
 
 
 class Drone2dNavigationEnv(Drone2dEnv):
-    """Reward flying to the target."""
+    """Reward progress toward the target and give a larger bonus for capture."""
 
     scene_defaults = (False, True, False)
     terminate_on_target = True
 
+    def __init__(self, *args, progress_reward_scale: float = 0.3, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.progress_reward_scale = progress_reward_scale
+
+    def step(self, action):
+        if self.target_enabled:
+            obs = self.get_observation()
+            self._previous_target_distance = distance_normalized(*obs[4:6], *obs[6:8])
+        return super().step(action)
+
     def _calculate_reward(self, obs, reached_target, picked_up, delivered) -> float:
+        if reached_target:
+            return float(self.reward_goal)
         if not self.target_enabled:
             return 0.0
         distance = distance_normalized(*obs[4:6], *obs[6:8])
-        return float(np.exp(-self.reward_distance_beta * distance)) + (
-            self.reward_goal if reached_target else 0.0
-        )
+        return float(self.progress_reward_scale * (self._previous_target_distance - distance))
 
 
 if __name__ == '__main__':

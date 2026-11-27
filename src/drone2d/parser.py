@@ -73,6 +73,14 @@ DISCRETE_TASKS = {
 
 @dataclass(kw_only=True)
 class SceneOptions:
+    fear: bool = False
+    """Penalize flying toward a nearby airspace boundary in the run task."""
+    fear_alpha: float | None = None
+    """Time to the boundary in seconds at which fear starts. Defaults to 1.0."""
+    fear_beta: float | None = None
+    """Maximum fear penalty at the boundary. Defaults to 1.0."""
+    max_episode_timesteps: int | None = None
+    """Maximum steps before an episode is truncated."""
     continual: bool = False
     """Respawn objects after use and continue after reaching the target."""
     battery: bool = True
@@ -94,8 +102,23 @@ def task_environment(env_id, task, tasks, default):
 
 
 def scene_kwargs(args, kwargs, argv):
-    if args.env_id in CONTINUOUS_TASKS.values() or args.env_id in DISCRETE_TASKS.values():
+    is_drone_env = args.env_id in CONTINUOUS_TASKS.values() or args.env_id in DISCRETE_TASKS.values()
+    episode_limit = args.max_episode_timesteps
+    if episode_limit is not None:
+        if episode_limit <= 0:
+            raise ValueError("--max-episode-timesteps must be positive")
+        kwargs["n_steps" if is_drone_env else "max_episode_steps"] = episode_limit
+    if is_drone_env:
         for key in ("battery", "target", "package", "continual"):
             if f"--{key}" in argv or f"--no-{key}" in argv:
                 kwargs[key] = getattr(args, key)
+    fear_options = ("fear", "fear_alpha", "fear_beta")
+    if "--fear" in argv or "--no-fear" in argv:
+        kwargs["fear"] = args.fear
+    for key in fear_options[1:]:
+        value = getattr(args, key)
+        if value is not None:
+            kwargs[key] = value
+    if args.env_id != CONTINUOUS_TASKS["run"] and any(key in kwargs for key in fear_options):
+        raise ValueError("Fear options are only supported with --task run")
     return kwargs

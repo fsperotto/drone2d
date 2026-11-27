@@ -3,7 +3,7 @@ import sys
 import random
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from dataclasses import dataclass
 from typing import Callable
 
@@ -26,6 +26,8 @@ from drone2d.training import export_training, make_rollout_envs
 
 @dataclass
 class Args(SceneOptions):
+    fear_decay: bool = False
+    """With --task run --fear, decay alpha and beta linearly over training."""
     target_dir: Path | None = None
     """Directory for the final model, episode JSON, training configuration, and learning curve PNG."""
     exp_name: str = os.path.basename(__file__)[: -len(".py")]
@@ -64,7 +66,7 @@ class Args(SceneOptions):
     """Step environments in one process or use one subprocess per environment."""
     num_envs: int = 1
     """the number of parallel game environments"""
-    num_steps: int = 512
+    num_batch_env_steps: Annotated[int, tyro.conf.arg(aliases=("--num-steps",))] = 512
     """the number of steps to run in each environment per policy rollout"""
     anneal_lr: bool = True
     """Toggle learning rate annealing for policy and value networks"""
@@ -167,14 +169,20 @@ if __name__ == "__main__":
     args = tyro.cli(Args, args=remaining_argv)
     try:
         args.env_id = task_environment(args.env_id, args.task, CONTINUOUS_TASKS, "survival")
+        args.env_kwargs = scene_kwargs(args, env_kwargs, remaining_argv)
     except ValueError as error:
         raise SystemExit(str(error)) from error
-    args.env_kwargs = scene_kwargs(args, env_kwargs, remaining_argv)
-    print("Env Kwargs:", args.env_kwargs) # Print parsed env_kwargs for verification
-
-    args.batch_size = int(args.num_envs * args.num_steps)
+    args.batch_size = int(args.num_envs * args.num_batch_env_steps)
     args.minibatch_size = int(args.batch_size // args.num_minibatches)
     args.num_iterations = args.total_timesteps // args.batch_size
+    if args.fear_decay:
+        if args.env_id != CONTINUOUS_TASKS["run"] or not args.env_kwargs.get("fear"):
+            raise SystemExit("--fear-decay requires --task run --fear")
+        if args.num_iterations == 0:
+            raise SystemExit("--fear-decay requires at least one full PPO rollout")
+        args.env_kwargs["fear_decay_steps"] = args.num_iterations * args.num_batch_env_steps
+    print("Env Kwargs:", args.env_kwargs)
+
     run_name = f"{args.env_id}/{args.exp_name}__{args.seed}__{int(time.time())}"
     if args.track:
         import wandb
@@ -218,12 +226,12 @@ if __name__ == "__main__":
     optimizer = optim.Adam(agent.parameters(), lr=args.learning_rate, eps=1e-5)
 
     # ALGO Logic: Storage setup
-    obs = torch.zeros((args.num_steps, args.num_envs) + envs.single_observation_space.shape).to(device)
-    actions = torch.zeros((args.num_steps, args.num_envs) + envs.single_action_space.shape).to(device)
-    logprobs = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    rewards = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    dones = torch.zeros((args.num_steps, args.num_envs)).to(device)
-    values = torch.zeros((args.num_steps, args.num_envs)).to(device)
+    obs = torch.zeros((args.num_batch_env_steps, args.num_envs) + envs.single_observation_space.shape).to(device)
+    actions = torch.zeros((args.num_batch_env_steps, args.num_envs) + envs.single_action_space.shape).to(device)
+    logprobs = torch.zeros((args.num_batch_env_steps, args.num_envs)).to(device)
+    rewards = torch.zeros((args.num_batch_env_steps, args.num_envs)).to(device)
+    dones = torch.zeros((args.num_batch_env_steps, args.num_envs)).to(device)
+    values = torch.zeros((args.num_batch_env_steps, args.num_envs)).to(device)
 
     # Create checkpoint directory
     checkpoint_dir = f"runs/{run_name}/checkpoints"
@@ -256,7 +264,7 @@ if __name__ == "__main__":
             lrnow = frac * args.learning_rate
             optimizer.param_groups[0]["lr"] = lrnow
 
-        for step in range(args.num_steps):
+        for step in range(args.num_batch_env_steps):
             global_step += args.num_envs
             now = time.monotonic()
             if now >= next_progress_time:
@@ -336,8 +344,8 @@ if __name__ == "__main__":
             next_value = agent.get_value(next_obs).reshape(1, -1)
             advantages = torch.zeros_like(rewards).to(device)
             lastgaelam = 0
-            for t in reversed(range(args.num_steps)):
-                if t == args.num_steps - 1:
+            for t in reversed(range(args.num_batch_env_steps)):
+                if t == args.num_batch_env_steps - 1:
                     nextnonterminal = 1.0 - next_done
                     nextvalues = next_value
                 else:
@@ -430,6 +438,9 @@ if __name__ == "__main__":
             for option in ("battery", "target", "package", "continual"):
                 attr = option if option == "continual" else f"{option}_enabled"
                 config["env_kwargs"][option] = envs.unwrapped.get_attr(attr)[0]
+            if args.env_id == CONTINUOUS_TASKS["run"]:
+                for option in ("fear", "fear_alpha", "fear_beta"):
+                    config["env_kwargs"][option] = envs.unwrapped.get_attr(option)[0]
 
     envs.close()
     writer.close()

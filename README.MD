@@ -90,9 +90,22 @@ The continuous scripts accept `--task base` (default), `hover`, `run`, `target`,
 | `base` | `Drone2D-v0` | Zero. Failures incur a penalty. |
 | `hover` | `Drone2D-hover-v0` | Approach zero linear and angular velocity for up to +1 per step. |
 | `run` | `Drone2D-run-v0` | Increase linear speed in any direction. |
-| `target` | `Drone2D-navigation-v0` | Approach and reach the target. |
+| `target` | `Drone2D-navigation-v0` | Small signed reward for distance gained or lost, scaled by 0.3. Capture gives +30 by default. |
 | `survive` | `Drone2D-budget-v0` | Approach the target, or approach the recharger when the battery is low. |
 | `delivery` | `Drone2D-budget-package-v0` | Pick up and deliver the package, with recharging favored when the battery is low. |
+
+For `run`, add `--fear` to penalize flying toward an airspace boundary.
+The estimate uses the drone's current linear velocity and the first wall it
+would cross along that direction. `--fear-alpha` sets the warning time in
+seconds (default 1.0). Below that time, the penalty grows exponentially up to
+`--fear-beta` (default 1.0). Leaving the airspace still ends the episode and
+applies the crash penalty in addition to the maximum fear penalty.
+Add `--fear-decay` to scale both settings linearly to zero on the final
+collected training step. Episode resets do not restart the schedule.
+
+```bash
+python train_continuous.py --task run --fear --fear-alpha 1.5 --fear-beta 2
+```
 
 The flat observation contains 15 floats in this order:
 
@@ -147,13 +160,16 @@ python visualize_discrete.py \
 
 Both trainers default to `--vector-backend sync`. Use `async` to step each
 environment in its own subprocess. To compare backends fairly, keep
-`--num-envs` and `--num-steps` the same.
+`--num-envs` and `--num-batch-env-steps` the same.
 
 ```bash
-python train_continuous.py --task delivery --num-envs 8 --num-steps 64 --vector-backend async
+python train_continuous.py --task delivery --num-envs 8 --num-batch-env-steps 64 --vector-backend async
 ```
 
 Eight environments and 64 steps collect 512 transitions per PPO update.
+Use `--max-episode-timesteps` to set the separate per-episode truncation
+limit. Drone episodes default to 2,000 steps. If both this flag and
+`--env.n_steps` are supplied, the flag takes precedence.
 Subprocess communication can outweigh the benefit for lightweight tasks.
 
 ### Export training artifacts

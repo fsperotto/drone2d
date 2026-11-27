@@ -238,9 +238,9 @@ if __name__ == "__main__":
     args = tyro.cli(Args, args=remaining_argv)
     try:
         args.env_id = task_environment(args.env_id, args.task, CONTINUOUS_TASKS, "survival")
+        args.env_kwargs = scene_kwargs(args, env_kwargs, remaining_argv)
     except ValueError as error:
         raise SystemExit(str(error)) from error
-    args.env_kwargs = scene_kwargs(args, env_kwargs, remaining_argv)
     print("--- Script Configuration ---")
     print(f"Environment ID:   {args.env_id}")
     print(f"Model Path:       {args.model_path}")
